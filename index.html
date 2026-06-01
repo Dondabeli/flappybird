@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Flappy Therapy UI</title>
+    <script src="https://unpkg.com/@rive-app/canvas@latest"></script>
+    <style>
+        body { 
+            background: #1a1a1a; display: flex; flex-direction: column; 
+            align-items: center; justify-content: center; min-height: 100vh;
+            color: #ffffff; font-family: 'Inter', system-ui, sans-serif; margin: 0; padding: 20px;
+        }
+        h1 { font-size: 24px; font-weight: 500; margin-bottom: 20px; text-align: center;}
+        
+        /* 9:16 Portrait Container */
+        .canvas-container {
+            width: 100%; max-width: 450px; aspect-ratio: 9 / 16; height: auto;
+            border-radius: 20px; background: #e6e6e6;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+            overflow: hidden; display: flex; align-items: center; justify-content: center;
+        }
+        
+        /* 1080x1920 lock prevents UI cropping */
+        canvas { width: 100%; height: 100%; object-fit: contain; outline: none; }
+        
+        .button-group {
+            display: flex;
+            gap: 15px;
+            margin-top: 30px;
+            flex-wrap: wrap;
+            justify-content: center;
+        }
+
+        button { 
+            padding: 15px 25px; 
+            font-size: 16px; 
+            font-weight: bold;
+            cursor: pointer; 
+            border-radius: 12px; 
+            border: none; 
+            transition: all 0.2s;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        
+        #btnUsb { background: #4CAF50; color: white; }
+        #btnUsb:hover { background: #45a049; transform: translateY(-2px); }
+        
+        #btnBle { background: #2196F3; color: white; }
+        #btnBle:hover { background: #1E88E5; transform: translateY(-2px); }
+
+        #status { margin-top: 15px; font-size: 14px; color: #888; font-family: monospace; }
+        
+        /* Custom Pressure Meter UI */
+        .meter-container {
+            width: 100%; max-width: 450px; margin-bottom: 20px;
+            background: #2a2a2a; padding: 20px; border-radius: 16px;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+            box-sizing: border-box;
+            border: 1px solid #333;
+        }
+        .meter-label {
+            display: flex; justify-content: space-between; margin-bottom: 12px;
+            font-size: 18px; font-weight: 600; color: #ffffff;
+            letter-spacing: 0.5px;
+        }
+        .meter-label span { color: #FF8FD9; font-weight: 700; }
+        .meter-bar {
+            width: 100%; height: 24px; background: #111; border-radius: 12px;
+            overflow: hidden; box-shadow: inset 0 2px 4px rgba(0,0,0,0.5);
+        }
+        .meter-fill {
+            height: 100%; width: 0%; 
+            background: linear-gradient(90deg, #4CAF50 0%, #FFEB3B 50%, #f44336 100%);
+            transition: width 0.15s cubic-bezier(0.4, 0, 0.2, 1);
+            border-radius: 12px;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>Flappy Therapy UI</h1>
+    
+    <!-- Pressure Meter Designer UI -->
+    <div class="meter-container">
+        <div class="meter-label">AIR PRESSURE <span id="pressureText">0%</span></div>
+        <div class="meter-bar">
+            <div id="pressureFill" class="meter-fill"></div>
+        </div>
+    </div>
+    
+    <div class="canvas-container">
+        <canvas id="riveCanvas" width="1080" height="1920"></canvas>
+    </div>
+    
+    <div class="button-group" id="controls">
+        <button id="btnUsb" onclick="connectESP32()">🔌 Wired (USB)</button>
+        <button id="btnBle" onclick="connectBLE()">📡 Wireless (BLE)</button>
+    </div>
+    <div id="status">Status: Waiting for hardware...</div>
+
+    <script>
+        let serialWriter; 
+        let isBlowing = false; // The digital lock
+        let activeInputs = [];
+        
+        const statusText = document.getElementById("status");
+        const controls = document.getElementById("controls");
+
+        // --- 1. RIVE INITIALIZATION ---
+        const r = new rive.Rive({
+            src: "./flappy.riv", 
+            canvas: document.getElementById("riveCanvas"),
+            autoplay: true,
+            // artboard: "Main Board 2", // Commented out to use the default artboard of the new file
+            layout: new rive.Layout({
+                fit: rive.Fit.Contain,
+                alignment: rive.Alignment.Center,
+            }),
+            onLoad: () => {
+                r.resizeDrawingSurfaceToCanvas();
+                const smName = r.stateMachineNames[0]; 
+                r.play(smName);
+                
+                // Dynamically grab all triggers
+                activeInputs = r.stateMachineInputs(smName);
+                
+                console.log("Rive Engine Loaded. Found these inputs in your flappy.riv file:");
+                if (activeInputs) {
+                    activeInputs.forEach(i => {
+                        let typeName = i.type === rive.StateMachineInputType.Trigger ? "Trigger" : 
+                                       i.type === rive.StateMachineInputType.Number ? "Number" : 
+                                       i.type === rive.StateMachineInputType.Boolean ? "Boolean" : "Unknown";
+                        console.log(`- Name: "${i.name}" | Type: ${typeName}`);
+                    });
+                }
+            },
+        });
+
+        // --- 2. CRASH DETECTION (HAPTIC) ---
+        r.on('statechange', (event) => {
+            const stateNames = event.data;
+            if (stateNames.some(name => name.toLowerCase().includes('death') || name.toLowerCase().includes('fail'))) {
+                sendCrashSignal();
+            }
+        });
+
+        async function sendCrashSignal() {
+            if (serialWriter) {
+                const data = new TextEncoder().encode('C');
+                await serialWriter.write(data);
+            }
+        }
+
+        // --- 3. THE 10% "LIGHT BLOW" TRIPWIRE ---
+        function processBreathData(value) {
+            if (isNaN(value)) return;
+            
+            // Visual UI Updates
+            document.getElementById("pressureText").innerText = `${value}%`;
+            document.getElementById("pressureFill").style.width = `${Math.min(value, 100)}%`;
+            
+            // Hide the lower status text details if we successfully get data to keep UI clean
+            if (statusText.innerText.includes("Waiting")) {
+                statusText.innerText = "Status: Receiving Breath Data!";
+                statusText.style.color = "#4CAF50";
+            }
+
+            // THE TAP: Fire at 20% pressure
+            if (value >= 20 && !isBlowing) {
+                isBlowing = true; // Close the lock
+                
+                // 1) OMNI-TAP METHOD: Send Mouse, Pointer, and Keyboard events simultaneously
+                const canvas = document.getElementById("riveCanvas");
+                const rect = canvas.getBoundingClientRect();
+                const clickX = rect.left + rect.width / 2;
+                const clickY = rect.top + rect.height / 2;
+
+                // Dispatch synthetic Mouse & Pointer Down
+                canvas.dispatchEvent(new MouseEvent("mousedown", { clientX: clickX, clientY: clickY, bubbles: true }));
+                canvas.dispatchEvent(new PointerEvent("pointerdown", { clientX: clickX, clientY: clickY, bubbles: true }));
+                
+                // Dispatch Spacebar Keystroke (Many HTML games rely on this)
+                window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", keyCode: 32, bubbles: true }));
+
+                setTimeout(() => {
+                    canvas.dispatchEvent(new MouseEvent("mouseup", { clientX: clickX, clientY: clickY, bubbles: true }));
+                    canvas.dispatchEvent(new PointerEvent("pointerup", { clientX: clickX, clientY: clickY, bubbles: true }));
+                    window.dispatchEvent(new KeyboardEvent("keyup", { key: " ", code: "Space", keyCode: 32, bubbles: true }));
+                }, 50);
+
+                // 2) BRUTE FORCE FALLBACK: Explicitly fire ALL available Trigger inputs
+                if (activeInputs) {
+                    activeInputs.forEach(input => {
+                        // If it's an action trigger, we fire it. This completely bypasses naming issues.
+                        if (input.type === rive.StateMachineInputType.Trigger) {
+                            input.fire();
+                        }
+                    });
+                }
+            } 
+            // THE RESET: Drop below 19% to unlock for the next blow (added lower threshold for sensitivity)
+            else if (value <= 19 && isBlowing) {
+                isBlowing = false; 
+            }
+        }
+
+        // --- 4. TWO-WAY WEB SERIAL LOGIC ---
+        async function connectESP32() {
+            try {
+                const port = await navigator.serial.requestPort();
+                await port.open({ baudRate: 9600 }); 
+                
+                controls.style.display = 'none';
+                statusText.innerText = "Status: Two-Way Serial Active!";
+                statusText.style.color = "#4CAF50";
+                
+                serialWriter = port.writable.getWriter();
+                const reader = port.readable.getReader();
+                const decoder = new TextDecoder();
+                let buffer = "";
+
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    
+                    buffer += decoder.decode(value);
+                    let lines = buffer.split('\n');
+                    
+                    if (lines.length > 1) {
+                        for (let i = 0; i < lines.length - 1; i++) {
+                            let rawData = lines[i].trim();
+                            if (rawData !== "") {
+                                processBreathData(parseInt(rawData));
+                            }
+                        }
+                        buffer = lines[lines.length - 1]; 
+                    }
+                }
+            } catch (error) {
+                console.error("Serial connection error: ", error);
+                statusText.innerText = "Status: Hardware Connection Failed.";
+                statusText.style.color = "#f44336";
+            }
+        }
+
+        // --- 5. WIRELESS CONNECTION (WEB BLUETOOTH) ---
+        async function connectBLE() {
+            const bleServiceUUID = '4fafc201-1fb5-459e-8fcc-c5c9c331914b';
+            const bleCharUUID = 'beb5483e-36e1-4688-b7f5-ea07361b26a8';
+
+            try {
+                statusText.innerText = "Status: Scanning for Bluetooth...";
+                
+                // Broad scan enabled to bypass strict iOS naming filters
+                const device = await navigator.bluetooth.requestDevice({
+                    acceptAllDevices: true, 
+                    optionalServices: [bleServiceUUID]
+                });
+
+                const server = await device.gatt.connect();
+                const service = await server.getPrimaryService(bleServiceUUID);
+                const characteristic = await service.getCharacteristic(bleCharUUID);
+
+                await characteristic.startNotifications();
+                
+                controls.style.display = 'none';
+                statusText.innerText = "Status: BLE Connected! Breathe now.";
+                statusText.style.color = "#2196F3";
+
+                characteristic.addEventListener('characteristicvaluechanged', (event) => {
+                    const valueStr = new TextDecoder().decode(event.target.value);
+                    processBreathData(parseInt(valueStr));
+                });
+
+                device.addEventListener('gattserverdisconnected', () => {
+                    statusText.innerText = "Status: Nebulizer Disconnected.";
+                    statusText.style.color = "#f44336";
+                    controls.style.display = 'flex';
+                });
+
+            } catch (error) {
+                console.error("BLE Error: ", error);
+                statusText.innerText = "Status: Bluetooth Pairing Failed or Canceled.";
+                statusText.style.color = "#f44336";
+            }
+        }
+    </script>
+</body>
+</html> 
